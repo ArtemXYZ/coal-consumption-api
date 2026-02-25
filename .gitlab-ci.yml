@@ -1,0 +1,98 @@
+# Этапы и порядок сборки:
+stages:
+  - build
+  - docker build
+  - deploy
+  - verify  # Добавляем этап проверки
+
+# Переменные:
+variables:
+  CONTAINER_IMAGE: $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_SLUG
+  APP_NAME: $CI_PROJECT_NAME
+  APP_PORT: $CI_APP_PORT  # Задан в GitLab Variables
+  #  APP_ENV: $CI_APP_ENV # Задан в GitLab Variables (file)
+  #  HOST_PORT: 8000
+
+# Этап настройки и сборки env:
+env file build:
+  stage: build
+  tags:
+    - docker
+  script:
+    #    - echo  "$APP_ENV" > .env
+    # Для File-type переменной GitLab автоматически создает
+    # переменную с суффиксом _PATH, содержащую путь к файлу
+    - cp "$CI_APP_ENV" .env
+  artifacts:
+    paths:
+      # Передаём .env между этапами
+      - .env
+    expire_in: 1 hour  # Живет 1 час.
+
+# Этап сборки Docker образа:
+build image:
+  stage: docker build
+  tags:
+    - hua-exp
+  dependencies:
+    - env file build  # Зависимость от предыдущего этапа
+  only:
+    - master
+  before_script:
+    - echo $CI_JOB_TOKEN | docker login -u "$CI_REGISTRY_USER" --password-stdin $CI_REGISTRY
+  script:
+    - docker build --pull -t $CONTAINER_IMAGE .
+    - docker push $CONTAINER_IMAGE
+
+# Этап деплоя:
+deploy to srv-exp(42):
+  stage: deploy
+  tags:
+    - prognoz
+  dependencies:
+    - env file build # Берем .env из артефактов
+  only:
+    - master
+  before_script:
+    - echo $CI_JOB_TOKEN | docker login -u "$CI_REGISTRY_USER" --password-stdin $CI_REGISTRY
+  script:
+    - echo "=== 1. Останавливаем старый контейнер ==="
+    - docker stop $APP_NAME || true
+    - docker rm $APP_NAME || true
+    - docker rmi $CONTAINER_IMAGE || true
+    - echo "=== 2. Запускаем новый контейнер ==="
+#    - docker run --env-file .env -d -p $HOST_PORT:$APP_PORT \
+#      --restart=unless-stopped --name $APP_NAME $CONTAINER_IMAGE
+#    - |
+#      docker run --env-file .env -d \
+#        -p $PORT:$APP_PORT \
+#        --restart=unless-stopped \
+#        --name $APP_NAME \
+#        $CONTAINER_IMAGE
+    # Сервер (для внешнего обращения):8005 →  Docker контейнер:  $CI_APP_PORT (или 8000 стандарт)
+    - docker run --env-file .env -d -p $CI_APP_PORT:$CI_APP_PORT --restart=unless-stopped --name $APP_NAME $CONTAINER_IMAGE
+    - sleep 15
+    - echo "=== ПРОВЕРКА КОНТЕЙНЕРА ==="
+    - docker ps -a
+    - echo "=== ЛОГИ ==="
+    - docker logs $APP_NAME
+    - echo "=== СЕТЬ ==="
+    - docker exec $APP_NAME sh -c "ss -tlnp || netstat -tlnp" || echo "Проверка сети не удалась"
+    - echo "=== ДЕПЛОЙ ЗАВЕРШЕН ==="
+
+## Этап проверки:
+#verify deployment:
+#  stage: verify
+#  tags:
+#    - prognoz
+#  needs: ["deploy to srv-exp(42)"]  # Исправлено - имя job в кавычках
+#  script:
+#    - echo "=== ПРОВЕРКА ДЕПЛОЯ ==="
+#    - echo "APP_PORT: $APP_PORT"
+#    - echo "APP_NAME: $APP_NAME"
+#    - docker exec $APP_NAME ps aux || echo "Не удалось проверить процессы"
+#    - docker exec $APP_NAME sh -c "which netstat && netstat -tlnp || which ss && ss -tlnp" || echo "Не удалось проверить сеть"
+#    - timeout 10 curl -f "http://localhost:$APP_PORT/docs" || timeout 10 curl -f "http://localhost:$APP_PORT" || echo "HTTP-запрос не удался"
+#    - docker exec $APP_NAME env | grep -E "(PORT|HOST|DB|DATABASE)" || echo "Не удалось проверить переменные"
+#    - docker inspect $APP_NAME --format='{{.State.Status}}' || echo "Контейнер не существует"
+#    - echo "=== ДИАГНОСТИКА ЗАВЕРШЕНА ==="
